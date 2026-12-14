@@ -1,0 +1,148 @@
+name: Release Windows widget
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release (for example v1.0.0)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Verify version tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid release tag format: $env:RELEASE_TAG (expected vX.Y.Z)"
+          }
+
+          $inPackage = $false
+          $version = $null
+          foreach ($line in Get-Content -LiteralPath Cargo.toml) {
+            if ($line -match '^\s*\[(?<section>[^\]]+)\]\s*(#.*)?$') {
+              $inPackage = ($Matches['section'].Trim() -ceq 'package')
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"(?<version>[^"]+)"') {
+              $version = $Matches['version']
+              break
+            }
+          }
+          if (-not $version) { throw 'Could not read [package] version from Cargo.toml' }
+          if ($env:RELEASE_TAG -cne "v$version") {
+            throw "Tag $env:RELEASE_TAG does not match Cargo.toml version v$version"
+          }
+
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve HEAD commit' }
+          $tagCommit = (git rev-parse "refs/tags/$($env:RELEASE_TAG)^{}").Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $tagCommit) {
+            throw "Release tag $env:RELEASE_TAG was not found in the repository"
+          }
+          if ($head -cne $tagCommit) {
+            throw 'Checked out commit does not match release tag'
+          }
+          Write-Host "Verified tag $env:RELEASE_TAG at commit $tagCommit (version $version)"
+
+      - name: Test and build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed' }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exeName = 'ComportMonitorWidget.exe'
+          $exePath = Join-Path 'target/release' $exeName
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Build output not found: $exePath"
+          }
+
+          $file = Get-Item -LiteralPath $exePath
+          if ($file.Length -le 0) { throw "Build output is empty: $exePath" }
+
+          $cargoToml = Get-Content -LiteralPath Cargo.toml -Raw
+          $versionMatch = [regex]::Match($cargoToml, '(?ms)^\s*\[package\]\s*$.*?^\s*version\s*=\s*"([^"]+)"')
+          if (-not $versionMatch.Success) { throw 'Could not read [package] version from Cargo.toml' }
+          $version = $versionMatch.Groups[1].Value
+          $parts = $version.Split('.')
+          if ($parts.Count -ne 3) { throw "Cargo.toml version must be X.Y.Z: $version" }
+          $vi = $file.VersionInfo
+          if ($vi.FileMajorPart -ne [int]$parts[0] -or
+              $vi.FileMinorPart -ne [int]$parts[1] -or
+              $vi.FileBuildPart -ne [int]$parts[2]) {
+            throw "PE version $($vi.FileVersion) does not match package version $version"
+          }
+
+          $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path 'target/release' 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            "$hash  $exeName`n",
+            [System.Text.Encoding]::ASCII
+          )
+
+          Write-Host ("Artifact: {0} ({1:N0} bytes)" -f $exePath, $file.Length)
+          Write-Host ("Version:  {0}" -f $vi.FileVersion)
+          Write-Host ("SHA-256:  {0}" -f $hash)
+          Write-Host ("Created:  {0}" -f $sumsPath)
+
+      - name: Upload and publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exePath = 'target/release/ComportMonitorWidget.exe'
+          $sumsPath = 'target/release/SHA256SUMS.txt'
+
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:RELEASE_TAG already exists; replacing assets"
+            gh release upload $env:RELEASE_TAG $exePath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }
+          } else {
+            Write-Host "Creating release $env:RELEASE_TAG"
+            gh release create $env:RELEASE_TAG $exePath $sumsPath --verify-tag --draft --title "COM 포트 모니터 $env:RELEASE_TAG" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
+          }
+
+          gh release edit $env:RELEASE_TAG --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }

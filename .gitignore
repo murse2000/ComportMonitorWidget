@@ -1,0 +1,10 @@
+/target/
+/dist/
+/bin/
+/obj/
+/tmp/
+/output/
+*.pdb
+*.ilk
+*.exp
+*.lib
