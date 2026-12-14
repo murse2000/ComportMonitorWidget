@@ -1,6 +1,7 @@
 //! 설치 준비(`--apply-update` 헬퍼 실행)와 헬퍼 본체 구현.
 //!
-//! 헬퍼는 UI 없이 동작하며 어떤 오류도 패닉 대신 `helper-error` 파일과 종료 코드로 남긴다.
+//! 헬퍼는 UI 없이 동작하며 오류를 `Result`로 처리해 `helper-error` 파일과 종료 코드로 남긴다.
+//! (릴리스 프로필은 `panic = "abort"`이므로 예기치 않은 abort는 부모가 종료 코드로 감지한다.)
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
@@ -28,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::json::{self, JsonNumber, JsonValue};
 use super::sha256;
-use super::{ReleaseInfo, UpdateError};
+use super::{ReleaseInfo, UpdateError, ASSET_NAME};
 
 const HELPER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PARENT_WAIT_TIMEOUT_MS: u32 = 30_000;
@@ -527,21 +528,93 @@ fn write_helper_error_if_possible(job_path: &Path, message: &str) {
     }
 }
 
+fn update_root() -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "LOCALAPPDATA 경로를 확인할 수 없습니다.".to_string())?;
+    Ok(PathBuf::from(local_app_data)
+        .join("ComportMonitorWidget")
+        .join("updates"))
+}
+
+fn is_lower_hex32(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// 작업 파일이 `%LOCALAPPDATA%\ComportMonitorWidget\updates\<32hex>\job.json` 구조인지 확인한다.
+/// 통과 시 정규화된 (업데이트 폴더, 대상 exe, 업데이트 원본 exe)를 반환한다.
+fn validate_helper_job_paths(
+    root: &Path,
+    job_path: &Path,
+    job: &InstallJob,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let canonical_root = fs::canonicalize(root)
+        .map_err(|e| format!("업데이트 폴더를 확인할 수 없습니다: {e}"))?;
+    let absolute_job = absolutize(job_path)
+        .map_err(|e| format!("작업 파일 경로를 확인할 수 없습니다: {e}"))?;
+    let canonical_job = fs::canonicalize(&absolute_job)
+        .map_err(|e| format!("작업 파일을 확인할 수 없습니다: {e}"))?;
+    if canonical_job.file_name().and_then(|n| n.to_str()) != Some("job.json") {
+        return Err("작업 파일 이름이 올바르지 않습니다.".to_string());
+    }
+    let update_dir = canonical_job
+        .parent()
+        .ok_or_else(|| "업데이트 작업 폴더를 확인할 수 없습니다.".to_string())?
+        .to_path_buf();
+    if update_dir.parent() != Some(canonical_root.as_path()) {
+        return Err("작업 파일이 업데이트 폴더 밖에 있습니다.".to_string());
+    }
+    let dir_name = update_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if !is_lower_hex32(dir_name) {
+        return Err("업데이트 작업 폴더 이름이 올바르지 않습니다.".to_string());
+    }
+
+    let expected_source = fs::canonicalize(update_dir.join(ASSET_NAME))
+        .map_err(|e| format!("업데이트 원본 파일을 확인할 수 없습니다: {e}"))?;
+    let canonical_source = fs::canonicalize(&job.source)
+        .map_err(|e| format!("업데이트 원본 파일을 확인할 수 없습니다: {e}"))?;
+    if canonical_source != expected_source {
+        return Err("업데이트 원본 파일이 작업 폴더의 실행 파일과 일치하지 않습니다.".to_string());
+    }
+
+    let canonical_target = fs::canonicalize(&job.target)
+        .map_err(|e| format!("업데이트 대상 파일을 확인할 수 없습니다: {e}"))?;
+    let target_name = canonical_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !target_name.eq_ignore_ascii_case(ASSET_NAME) {
+        return Err("업데이트 대상 파일 이름이 올바르지 않습니다.".to_string());
+    }
+    if canonical_target == canonical_source
+        || canonical_target.starts_with(&update_dir)
+        || canonical_target.starts_with(&canonical_root)
+    {
+        return Err("업데이트 대상 파일이 업데이트 폴더 안에 있습니다.".to_string());
+    }
+    match fs::metadata(&canonical_target) {
+        Ok(meta) if meta.is_file() => {}
+        _ => return Err("업데이트 대상 파일이 존재하지 않습니다.".to_string()),
+    }
+
+    Ok((
+        strip_verbatim_prefix(&update_dir),
+        strip_verbatim_prefix(&canonical_target),
+        strip_verbatim_prefix(&canonical_source),
+    ))
+}
+
 fn helper_main(job_path: &Path) -> Result<(), String> {
     let job_text = fs::read_to_string(job_path)
         .map_err(|e| format!("업데이트 작업 파일을 읽지 못했습니다: {e}"))?;
     let job = InstallJob::from_json(&job_text)?;
-
-    let update_dir = job_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "업데이트 폴더 경로를 확인할 수 없습니다.".to_string())?;
-    let target = PathBuf::from(&job.target);
-    let source = PathBuf::from(&job.source);
+    let raw_source = PathBuf::from(&job.source);
 
     // 1) source SHA-256 재검증 (ready 이전)
-    let source_hash = sha256::sha256_file_hex(&source)
+    let source_hash = sha256::sha256_file_hex(&raw_source)
         .map_err(|e| format!("업데이트 파일을 검증하지 못했습니다: {e}"))?;
     if !sha256::hash_matches(&source_hash, &job.sha256) {
         return Err(
@@ -553,25 +626,35 @@ fn helper_main(job_path: &Path) -> Result<(), String> {
     // 2) 부모 프로세스 신원 확인 (PID 재사용 방지)
     let parent = verify_parent_process(job.parent_pid, job.parent_started_ticks)?;
 
-    // 3) 사전 검증 통과 → ready 기록
+    // 3) 작업 파일/원본/대상 경로가 신뢰할 수 있는 업데이트 폴더 구조인지 확인
+    let root = update_root()?;
+    let (update_dir, target, source) = validate_helper_job_paths(&root, job_path, &job)?;
+
+    // 4) 사전 검증 통과 → ready 기록
     fs::write(update_dir.join("ready"), b"ready")
         .map_err(|e| format!("준비 상태 파일을 기록하지 못했습니다: {e}"))?;
 
-    // 4) 부모 종료 대기 (최대 30초). 시간 초과 시 교체하지 않고 실패.
+    // 5) 부모 종료 대기 (최대 30초). 시간 초과 시 교체하지 않고 실패.
     if let ParentState::Alive(handle) = parent {
         let wait = unsafe { WaitForSingleObject(handle.0, PARENT_WAIT_TIMEOUT_MS) };
         if wait != WAIT_OBJECT_0 {
-            return Err(match wait {
-                WAIT_TIMEOUT => "앱이 30초 안에 종료되지 않아 업데이트를 취소했습니다.".to_string(),
-                other => format!(
-                    "앱 종료를 기다리는 중 오류가 발생했습니다 (대기 결과 {other}, Win32 오류 {}).",
-                    unsafe { GetLastError() }
-                ),
-            });
+            // 타임아웃 직후 부모가 이미 종료되었는지 한 번 더 확인한다.
+            let already_gone = unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0;
+            if !already_gone {
+                return Err(match wait {
+                    WAIT_TIMEOUT => {
+                        "앱이 30초 안에 종료되지 않아 업데이트를 취소했습니다.".to_string()
+                    }
+                    other => format!(
+                        "앱 종료를 기다리는 중 오류가 발생했습니다 (대기 결과 {other}, Win32 오류 {}).",
+                        unsafe { GetLastError() }
+                    ),
+                });
+            }
         }
     }
 
-    // 5) 복사 → 해시 재검증 → 원자적 교체 → 새 버전 기동
+    // 6) 복사 → 해시 재검증 → 원자적 교체 → 새 버전 기동
     install_and_restart(job_path, &update_dir, &job, &target, &source)
 }
 
@@ -627,7 +710,11 @@ fn replace_file(incoming: &Path, target: &Path, backup: &Path) -> Result<(), Str
     let replace_error = unsafe { GetLastError() };
 
     // 폴백 교체에서도 롤백할 수 있도록 기존 target을 backup으로 복사해 둔다(실패해도 교체는 계속).
-    let _ = unsafe { CopyFileW(target_w.as_ptr(), backup_w.as_ptr(), 1) };
+    let backup_ok = unsafe { CopyFileW(target_w.as_ptr(), backup_w.as_ptr(), 1) } != 0;
+    if !backup_ok {
+        // 실패했을 수 있는 부분 백업 파일은 롤백 후보로 쓰지 않도록 제거한다.
+        let _ = fs::remove_file(backup);
+    }
 
     let ok = unsafe {
         MoveFileExW(
@@ -1102,6 +1189,57 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"\\?\Volume{abc}\app.exe")),
             PathBuf::from(r"\\?\Volume{abc}\app.exe")
         );
+    }
+
+    #[test]
+    fn helper_path_validation_enforces_update_folder_layout() {
+        let base = temp_dir("path-validate");
+        let root = base.join("updates");
+        let job_dir = root.join("0123456789abcdef0123456789abcdef");
+        fs::create_dir_all(&job_dir).unwrap();
+        let target_dir = base.join("app");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("ComportMonitorWidget.exe");
+        let source = job_dir.join("ComportMonitorWidget.exe");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&source, b"new").unwrap();
+        let job = InstallJob {
+            target: absolutize(&target).unwrap().to_string_lossy().into_owned(),
+            source: absolutize(&source).unwrap().to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            parent_pid: 1,
+            parent_started_ticks: 1,
+        };
+        let job_path = job_dir.join("job.json");
+        fs::write(&job_path, job.to_json()).unwrap();
+
+        let (dir, t, s) = validate_helper_job_paths(&root, &job_path, &job).unwrap();
+        assert_eq!(dir, strip_verbatim_prefix(&fs::canonicalize(&job_dir).unwrap()));
+        assert_eq!(t, strip_verbatim_prefix(&fs::canonicalize(&target).unwrap()));
+        assert_eq!(s, strip_verbatim_prefix(&fs::canonicalize(&source).unwrap()));
+
+        // 대상 파일 이름이 다르면 거부한다.
+        let other_target = target_dir.join("other.exe");
+        fs::write(&other_target, b"old").unwrap();
+        let mut bad = job.clone();
+        bad.target = absolutize(&other_target).unwrap().to_string_lossy().into_owned();
+        assert!(validate_helper_job_paths(&root, &job_path, &bad).is_err());
+
+        // 원본이 작업 폴더 밖을 가리키면 거부한다.
+        let outside_source = base.join("ComportMonitorWidget.exe");
+        fs::write(&outside_source, b"new").unwrap();
+        let mut bad = job.clone();
+        bad.source = absolutize(&outside_source).unwrap().to_string_lossy().into_owned();
+        assert!(validate_helper_job_paths(&root, &job_path, &bad).is_err());
+
+        // 작업 폴더 이름이 32자리 소문자 hex가 아니면 거부한다.
+        let bad_dir = root.join("not-a-guid");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_job_path = bad_dir.join("job.json");
+        fs::write(&bad_job_path, job.to_json()).unwrap();
+        assert!(validate_helper_job_paths(&root, &bad_job_path, &job).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

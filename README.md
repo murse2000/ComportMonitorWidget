@@ -130,6 +130,7 @@ ComportMonitorWidget/
 │  ├─ paint.rs / layout.rs / theme.rs  # GDI+ 커스텀 페인팅, 논리 레이아웃, 색상 토큰
 │  ├─ gfx.rs / window.rs / winutil.rs  # GDI+·Win32 래퍼
 │  ├─ ports.rs / startup.rs / settings.rs  # COM 포트 열거, 자동 실행, 설정 저장
+│  ├─ demo.rs                      # UI 미리보기용 데모 데이터
 │  ├─ update_dialog.rs             # 업데이트 안내·승인·진행률 대화상자
 │  └─ update/                      # GitHub Releases 확인·다운로드·검증·설치 헬퍼
 ├─ build.rs                        # 아이콘·매니페스트·버전 리소스 임베드

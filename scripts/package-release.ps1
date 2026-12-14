@@ -32,16 +32,16 @@ $sumsPath = Join-Path $distDir 'SHA256SUMS.txt'
 Push-Location -LiteralPath $repoRoot
 try {
     if (-not $SkipTests) {
-        Write-Host '==> cargo test'
-        & cargo test
+        Write-Host '==> cargo test --locked'
+        & cargo test --locked
         if ($LASTEXITCODE -ne 0) { throw "cargo test 실패 (exit code $LASTEXITCODE)" }
     } else {
         Write-Host '==> cargo test 건너뜀 (-SkipTests)'
     }
 
     if (-not $SkipBuild) {
-        Write-Host '==> cargo build --release'
-        & cargo build --release
+        Write-Host '==> cargo build --release --locked'
+        & cargo build --release --locked
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release 실패 (exit code $LASTEXITCODE)" }
     } else {
         Write-Host '==> cargo build --release 건너뜀 (-SkipBuild)'
@@ -56,6 +56,17 @@ try {
 
     $file = Get-Item -LiteralPath $distExe
     if ($file.Length -le 0) { throw "실행 파일이 비어 있습니다: $distExe" }
+
+    $cargoToml = Get-Content -LiteralPath (Join-Path $repoRoot 'Cargo.toml') -Raw
+    $versionMatch = [regex]::Match($cargoToml, '(?ms)^\s*\[package\]\s*$.*?^\s*version\s*=\s*"([^"]+)"')
+    if (-not $versionMatch.Success) { throw 'Cargo.toml에서 [package] version을 읽을 수 없습니다.' }
+    $parts = $versionMatch.Groups[1].Value.Split('.')
+    if ($parts.Count -ne 3) { throw "Cargo.toml version은 X.Y.Z 형식이어야 합니다: $($versionMatch.Groups[1].Value)" }
+    if ($file.VersionInfo.FileMajorPart -ne [int]$parts[0] -or
+        $file.VersionInfo.FileMinorPart -ne [int]$parts[1] -or
+        $file.VersionInfo.FileBuildPart -ne [int]$parts[2]) {
+        throw "PE 버전($($file.VersionInfo.FileVersion))이 Cargo.toml 버전($($versionMatch.Groups[1].Value))과 일치하지 않습니다."
+    }
 
     $hash = (Get-FileHash -LiteralPath $distExe -Algorithm SHA256).Hash.ToLowerInvariant()
     [System.IO.File]::WriteAllText($sumsPath, "$hash  $exeName`n", [System.Text.Encoding]::ASCII)

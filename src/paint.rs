@@ -145,52 +145,59 @@ fn paint_status_line(
     }
 
     c.fill_circle(dot_x, dot_y, 3.2 * s, GREEN);
+    // 우측 메뉴/숨기기 버튼(x=282)과 겹치지 않도록 남은 폭 안에서만 그리고 말줄임한다.
+    let max_right = 276.0;
     let first = format!("실시간 감시 중 · 정상 {working_count}개");
+    let first_w = c.measure_line(&first, FONT, 11.0 * s, false) / s;
+    let first_avail = (max_right - text_x).max(0.0);
     c.text(
         &first,
         text_x * s,
         text_y * s,
-        190.0 * s,
+        first_avail * s,
         18.0 * s,
         FONT,
         11.0 * s,
         false,
         TEXT_SECONDARY,
         TextAlign::Left,
-        false,
+        true,
     );
-    let mut cursor = text_x + c.measure_line(&first, FONT, 11.0 * s, false) / s + 3.0;
-    if error_count > 0 {
+    let mut cursor = text_x + first_w.min(first_avail) + 3.0;
+    if error_count > 0 && cursor + 24.0 < max_right {
         let segment = format!("· 오류 {error_count}개");
+        let seg_w = c.measure_line(&segment, FONT, 11.0 * s, true) / s;
+        let avail = (max_right - cursor).max(0.0);
         c.text(
             &segment,
             cursor * s,
             text_y * s,
-            90.0 * s,
+            avail * s,
             18.0 * s,
             FONT,
             11.0 * s,
             true,
             RED_SOFT,
             TextAlign::Left,
-            false,
+            true,
         );
-        cursor += c.measure_line(&segment, FONT, 11.0 * s, true) / s + 3.0;
+        cursor += seg_w.min(avail) + 3.0;
     }
-    if unknown_count > 0 {
+    if unknown_count > 0 && cursor + 24.0 < max_right {
         let segment = format!("· 확인 중 {unknown_count}개");
+        let avail = (max_right - cursor).max(0.0);
         c.text(
             &segment,
             cursor * s,
             text_y * s,
-            100.0 * s,
+            avail * s,
             18.0 * s,
             FONT,
             10.5 * s,
             false,
             ACCENT_BRIGHT,
             TextAlign::Left,
-            false,
+            true,
         );
     }
 }

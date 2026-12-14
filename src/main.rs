@@ -16,24 +16,26 @@ mod winutil;
 
 use std::ffi::OsString;
 use std::ptr::null_mut;
+use std::process::ExitCode;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS,
 };
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 
 use crate::winutil::to_wide;
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
 
     // 업데이트 설치 헬퍼 모드: UI/뮤텍스 없이 즉시 교체 작업 수행.
     if args.len() >= 3 && args[1] == "--apply-update" {
-        std::process::exit(update::run_install_helper(&args[2]));
+        let code = update::run_install_helper(&args[2]);
+        return ExitCode::from(code as u8);
     }
 
     if args.iter().skip(1).any(|arg| arg == "--self-test") {
-        std::process::exit(run_self_test());
+        return ExitCode::from(run_self_test() as u8);
     }
 
     // 단일 인스턴스: 두 번째 실행이면 기존 위젯을 표시하도록 신호만 보내고 종료.
@@ -49,21 +51,32 @@ fn main() {
                 CloseHandle(mutex);
             }
         }
-        return;
+        return ExitCode::SUCCESS;
     }
 
     window::enable_dark_app_mode();
     let Some(_gdiplus) = gfx::GdiPlus::init() else {
         unsafe {
             if !mutex.is_null() {
-                ReleaseMutex(mutex);
                 CloseHandle(mutex);
             }
         }
-        std::process::exit(1);
+        return ExitCode::from(1);
     };
 
-    let demo = if args.iter().skip(1).any(|a| a == "--demo-dialog") {
+    let exit_code = widget::run_app(demo_mode(&args));
+
+    // _gdiplus는 main 반환 시 drop되며 GdiplusShutdown이 호출된다.
+    unsafe {
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+    }
+    ExitCode::from(exit_code as u8)
+}
+
+fn demo_mode(args: &[OsString]) -> demo::DemoMode {
+    if args.iter().skip(1).any(|a| a == "--demo-dialog") {
         demo::DemoMode::Dialog
     } else if args.iter().skip(1).any(|a| a == "--demo-update") {
         demo::DemoMode::Update
@@ -73,17 +86,7 @@ fn main() {
         demo::DemoMode::Ports
     } else {
         demo::DemoMode::None
-    };
-
-    let exit_code = widget::run_app(demo);
-
-    unsafe {
-        if !mutex.is_null() {
-            ReleaseMutex(mutex);
-            CloseHandle(mutex);
-        }
     }
-    std::process::exit(exit_code);
 }
 
 fn run_self_test() -> i32 {
@@ -92,6 +95,7 @@ fn run_self_test() -> i32 {
         ports::extract_port("Not a serial device").is_none(),
         ports::extract_port("(COM3 )").is_none(),
         ports::normalize_port("com03").as_deref() == Some("COM3"),
+        ports::normalize_port("éé").is_none(),
         ports::port_number("COM10") == 10,
         ports::port_number("COM") == u32::MAX,
         update::Version::parse("v1.2.3")

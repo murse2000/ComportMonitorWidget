@@ -1,12 +1,14 @@
 //! 메인 위젯 창 + 트레이 아이콘 + 메뉴 + 업데이트 오케스트레이션.
 
+use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
+    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, HDC, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -54,6 +56,8 @@ const CMD_STARTUP: u32 = 105;
 const CMD_EXIT: u32 = 106;
 
 const WM_MOUSELEAVE_CONST: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_PRINTCLIENT: u32 = 0x0318;
 const TME_LEAVE_CONST: u32 = 2;
 const DBT_DEVICEARRIVAL: u32 = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
@@ -64,6 +68,48 @@ const KEY_R: usize = 0x52;
 struct UpdateCheckPayload {
     manual: bool,
     result: Result<Option<ReleaseInfo>, UpdateError>,
+}
+
+/// 워커 스레드 → UI 스레드 전달용 메시지. lParam 포인터 대신 큐로 소유권을 옮긴다.
+enum WidgetMail {
+    Ports(PortSnapshot),
+    UpdateChecked(UpdateCheckPayload),
+    Declined(String),
+}
+
+static MAILBOX: Mutex<VecDeque<WidgetMail>> = Mutex::new(VecDeque::new());
+
+fn post_mail(hwnd: HWND, msg: u32, mail: WidgetMail) {
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        MAILBOX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(mail);
+        let _ = PostMessageW(hwnd, msg, 0, 0);
+    }
+}
+
+/// 큐에서 특정 종류의 메시지만 꺼낸다.
+fn take_mails<T>(mut extract: impl FnMut(WidgetMail) -> Result<T, WidgetMail>) -> Vec<T> {
+    let mut queue = MAILBOX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut found = Vec::new();
+    let mut keep = VecDeque::new();
+    while let Some(mail) = queue.pop_front() {
+        match extract(mail) {
+            Ok(value) => found.push(value),
+            Err(mail) => keep.push_back(mail),
+        }
+    }
+    *queue = keep;
+    found
+}
+
+/// 업데이트 대화상자에서 "나중에"를 선택했을 때 위젯으로 태그를 전달한다.
+pub(crate) fn post_declined(owner: HWND, tag: String) {
+    post_mail(owner, update_dialog::WM_APP_DLG_DECLINED, WidgetMail::Declined(tag));
 }
 
 struct App {
@@ -94,6 +140,8 @@ struct App {
     refresh_again: bool,
     has_saved_position: bool,
     first_layout_applied: bool,
+    suppress_next_tray_up: bool,
+    taskbar_created_msg: u32,
 }
 
 pub fn run_app(demo: DemoMode) -> i32 {
@@ -141,19 +189,10 @@ pub fn run_app(demo: DemoMode) -> i32 {
             DispatchMessageW(&msg);
         }
         UnregisterClassW(class_name.as_ptr(), hinst);
+        // DestroyWindow 이후에도 &mut App 빌림이 끝날 때까지 Box를 유지한 뒤 여기서 해제한다.
+        drop(Box::from_raw(ptr));
+        MAILBOX.lock().unwrap_or_else(|e| e.into_inner()).clear();
         msg.wParam as i32
-    }
-}
-
-fn post_payload<T>(hwnd: HWND, msg: u32, payload: T) {
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return;
-        }
-        let raw = Box::into_raw(Box::new(payload));
-        if PostMessageW(hwnd, msg, 0, raw as isize) == 0 {
-            drop(Box::from_raw(raw));
-        }
     }
 }
 
@@ -231,6 +270,8 @@ impl App {
             refresh_again: false,
             has_saved_position: false,
             first_layout_applied: false,
+            suppress_next_tray_up: false,
+            taskbar_created_msg: 0,
         }
     }
 
@@ -275,9 +316,19 @@ impl App {
             self.apply_layout();
         }
 
+        self.taskbar_created_msg = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
         self.tray_icon = Some(window::load_app_icon(0));
         self.add_tray_icon();
         self.update_tray_tooltip();
+        if self.demo == DemoMode::None {
+            if let Some(message) = update::cleanup_update_dirs() {
+                self.show_balloon(
+                    "업데이트 알림",
+                    &message,
+                    NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+                );
+            }
+        }
 
         unsafe {
             ShowWindow(self.hwnd, if self.demo == DemoMode::None { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -324,9 +375,8 @@ impl App {
             }
             self.tray_added = false;
         }
-        if let Some(icon) = self.tray_icon.take() {
-            icon.destroy();
-        }
+        // LoadedIcon의 Drop이 소유한 HICON을 DestroyIcon으로 해제한다.
+        self.tray_icon.take();
     }
 
     fn update_tray_tooltip(&mut self) {
@@ -390,7 +440,7 @@ impl App {
         let hwnd_addr = self.hwnd as usize;
         thread::spawn(move || {
             let snapshot = ports::read_ports();
-            post_payload(hwnd_addr as HWND, WM_PORTS_READY, snapshot);
+            post_mail(hwnd_addr as HWND, WM_PORTS_READY, WidgetMail::Ports(snapshot));
         });
     }
 
@@ -488,7 +538,9 @@ impl App {
                     (16.0 * self.scale).round() as i32,
                     BORDER_DWM,
                 );
-                settings::save_position(x, y);
+                if self.demo == DemoMode::None {
+                    settings::save_position(x, y);
+                }
             }
         }
     }
@@ -552,10 +604,10 @@ impl App {
         let current = update::current_version();
         thread::spawn(move || {
             let result = update::check_latest(&current);
-            post_payload(
+            post_mail(
                 hwnd_addr as HWND,
                 WM_UPDATE_CHECKED,
-                UpdateCheckPayload { manual, result },
+                WidgetMail::UpdateChecked(UpdateCheckPayload { manual, result }),
             );
         });
     }
@@ -615,12 +667,13 @@ impl App {
         let Some(release) = self.update.clone() else {
             return;
         };
+        let demo = self.demo != DemoMode::None;
         if update_dialog::is_open() {
             self.dialog_open = true;
-            let _ = update_dialog::open(self.hwnd, &release, update::current_version());
+            let _ = update_dialog::open(self.hwnd, &release, update::current_version(), demo);
             return;
         }
-        if update_dialog::open(self.hwnd, &release, update::current_version()) {
+        if update_dialog::open(self.hwnd, &release, update::current_version(), demo) {
             self.dialog_open = true;
         }
     }
@@ -705,9 +758,20 @@ impl App {
             CMD_TOPMOST => {
                 self.always_on_top = !self.always_on_top;
                 window::set_topmost(self.hwnd, self.always_on_top);
-                settings::save_always_on_top(self.always_on_top);
+                if self.demo == DemoMode::None {
+                    settings::save_always_on_top(self.always_on_top);
+                }
             }
             CMD_STARTUP => {
+                if self.demo != DemoMode::None {
+                    show_message(
+                        self.hwnd,
+                        "시작 프로그램 설정",
+                        "데모 모드에서는 자동 실행 설정을 변경하지 않습니다.",
+                        MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+                    );
+                    return;
+                }
                 let enabled = startup::is_startup_enabled();
                 if let Err(error) = startup::set_startup(!enabled) {
                     show_message(
@@ -726,14 +790,20 @@ impl App {
     fn handle_tray_event(&mut self, event: u32) {
         match event {
             WM_LBUTTONUP => {
-                unsafe {
-                    SetTimer(self.hwnd, TIMER_TRAY_CLICK, 230, None);
+                if self.suppress_next_tray_up {
+                    self.suppress_next_tray_up = false;
+                } else {
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_TRAY_CLICK, 230, None);
+                    }
                 }
             }
             WM_LBUTTONDBLCLK => {
                 unsafe {
                     KillTimer(self.hwnd, TIMER_TRAY_CLICK);
                 }
+                // 더블클릭 뒤 따라오는 두 번째 WM_LBUTTONUP이 토글 타이머를 다시 걸지 않게 한다.
+                self.suppress_next_tray_up = true;
                 self.show_widget();
             }
             WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -764,28 +834,52 @@ impl App {
         }
     }
 
+    fn paint_to_hdc(&self, hdc: HDC) {
+        unsafe {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(self.hwnd, &mut client);
+            let (w, h) = (client.right - client.left, client.bottom - client.top);
+            let model = WidgetModel {
+                ports: &self.ports,
+                ports_error: self.ports_error.as_deref(),
+                new_ports: &self.new_ports,
+                scroll: self.scroll,
+                hover: self.hover,
+                pressed: self.pressed,
+                update_version: self.update.as_ref().map(|r| r.tag.as_str()),
+            };
+            crate::gfx::paint_buffered(hdc, w, h, |canvas| {
+                paint_widget(canvas, &model, &self.layout, self.scale);
+            });
+        }
+    }
+
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
+            // Explorer 재시작 후 트레이 아이콘을 다시 등록한다.
+            self.tray_added = false;
+            self.add_tray_icon();
+            self.update_tray_tooltip();
+            return 0;
+        }
         match msg {
             WM_PAINT => {
                 unsafe {
                     let mut ps: PAINTSTRUCT = std::mem::zeroed();
                     let hdc = BeginPaint(hwnd, &mut ps);
-                    let mut client: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    let (w, h) = (client.right - client.left, client.bottom - client.top);
-                    let model = WidgetModel {
-                        ports: &self.ports,
-                        ports_error: self.ports_error.as_deref(),
-                        new_ports: &self.new_ports,
-                        scroll: self.scroll,
-                        hover: self.hover,
-                        pressed: self.pressed,
-                        update_version: self.update.as_ref().map(|r| r.tag.as_str()),
-                    };
-                    crate::gfx::paint_buffered(hdc, w, h, |canvas| {
-                        paint_widget(canvas, &model, &self.layout, self.scale);
-                    });
+                    self.paint_to_hdc(hdc);
                     EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            WM_PRINTCLIENT => {
+                self.paint_to_hdc(wparam as HDC);
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if self.pressed != Hot::None {
+                    self.pressed = Hot::None;
+                    unsafe { InvalidateRect(hwnd, null(), 0) };
                 }
                 0
             }
@@ -935,15 +1029,21 @@ impl App {
                 0
             }
             WM_PORTS_READY => {
-                if lparam != 0 {
-                    let snapshot = unsafe { *Box::from_raw(lparam as *mut PortSnapshot) };
+                let snapshots = take_mails(|mail| match mail {
+                    WidgetMail::Ports(snapshot) => Ok(snapshot),
+                    other => Err(other),
+                });
+                for snapshot in snapshots {
                     self.on_ports_ready(snapshot);
                 }
                 0
             }
             WM_UPDATE_CHECKED => {
-                if lparam != 0 {
-                    let payload = unsafe { *Box::from_raw(lparam as *mut UpdateCheckPayload) };
+                let payloads = take_mails(|mail| match mail {
+                    WidgetMail::UpdateChecked(payload) => Ok(payload),
+                    other => Err(other),
+                });
+                for payload in payloads {
                     self.on_update_checked(payload);
                 }
                 0
@@ -957,9 +1057,14 @@ impl App {
                 0
             }
             update_dialog::WM_APP_DLG_DECLINED => {
-                if lparam != 0 {
-                    let tag = unsafe { *Box::from_raw(lparam as *mut String) };
-                    settings::save_skipped_update(Some(&tag));
+                let tags = take_mails(|mail| match mail {
+                    WidgetMail::Declined(tag) => Ok(tag),
+                    other => Err(other),
+                });
+                for tag in tags {
+                    if self.demo == DemoMode::None {
+                        settings::save_skipped_update(Some(&tag));
+                    }
                     self.skipped_update = Some(tag);
                 }
                 0
@@ -1028,6 +1133,7 @@ impl App {
                     unsafe { KillTimer(hwnd, timer) };
                 }
                 self.remove_tray();
+                MAILBOX.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 unsafe { PostQuitMessage(0) };
                 0
             }
@@ -1038,11 +1144,8 @@ impl App {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
-        if !ptr.is_null() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
-        }
+        // Box<App> 해제는 DestroyWindow 호출 스택이 모두 끝난 뒤 run_app에서 수행한다.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;

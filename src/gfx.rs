@@ -85,6 +85,14 @@ pub struct Canvas {
     graphics: *mut GpGraphics,
 }
 
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDeleteGraphics(self.graphics);
+        }
+    }
+}
+
 impl Canvas {
     pub fn from_hdc(hdc: HDC) -> Option<Self> {
         unsafe {

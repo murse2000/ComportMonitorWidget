@@ -65,14 +65,19 @@ pub fn extract_port(name: &str) -> Option<String> {
 
 /// `com12` → `COM12`. 형식이 `COM` + 숫자가 아니면 None.
 pub fn normalize_port(text: &str) -> Option<String> {
-    if text.len() < 4 || text.len() > 8 || !text[..3].eq_ignore_ascii_case("com") {
+    // UTF-8 바이트 경계 패닉을 피하려고 ASCII 바이트로만 검사한다.
+    if !text.is_ascii() || text.len() < 4 || text.len() > 8 {
         return None;
     }
-    let digits = &text[3..];
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = text.as_bytes();
+    if !bytes[..3].eq_ignore_ascii_case(b"com") {
         return None;
     }
-    let number: u32 = digits.parse().ok()?;
+    let digits = &bytes[3..];
+    if !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
     Some(format!("COM{number}"))
 }
 
@@ -105,10 +110,14 @@ fn sanitize(text: &str) -> String {
 
 /// COM 번호(숫자) 기준 정렬 키. 파싱 실패 시 뒤로 보낸다.
 pub fn port_number(port: &str) -> u32 {
-    if port.len() > 3 && port[..3].eq_ignore_ascii_case("com") {
-        let digits = &port[3..];
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return digits.parse::<u32>().unwrap_or(u32::MAX);
+    let bytes = port.as_bytes();
+    if bytes.len() > 3 && bytes[..3].eq_ignore_ascii_case(b"com") {
+        let digits = &bytes[3..];
+        if !digits.is_empty() && digits.iter().all(|b| b.is_ascii_digit()) {
+            return std::str::from_utf8(digits)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
         }
     }
     u32::MAX
@@ -348,6 +357,10 @@ mod tests {
         assert_eq!(normalize_port("COM"), None);
         assert_eq!(normalize_port("LPT1"), None);
         assert_eq!(normalize_port("COM+3"), None);
+        // 멀티바이트 UTF-8 문자가 짧은 길이로 들어와도 패닉 없이 거부해야 한다.
+        assert_eq!(normalize_port("éé"), None);
+        assert_eq!(normalize_port("ééé"), None);
+        assert_eq!(port_number("éé"), u32::MAX);
     }
 
     #[test]

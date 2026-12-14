@@ -1,8 +1,9 @@
 //! 업데이트 안내/승인/다운로드 진행 대화상자 (커스텀 GDI+ 페인팅).
 
+use std::cell::{Cell, RefCell};
 use std::ptr::{null_mut, null};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +47,8 @@ const CLOSE_RECT: Rect = Rect::new(DIALOG_W - 20.0 - 28.0, 16.0, 28.0, 28.0);
 const NOTES_BOX: Rect = Rect::new(20.0, 148.0, DIALOG_W - 40.0, 184.0);
 const TME_LEAVE: u32 = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_PRINTCLIENT: u32 = 0x0318;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Btn {
@@ -75,6 +78,9 @@ struct UpdateDialog {
     scroll: f32,
     max_scroll: f32,
     cancel: Option<Arc<AtomicBool>>,
+    progress: Arc<(AtomicU64, AtomicU64)>,
+    outcome: Arc<Mutex<Option<Result<(), String>>>>,
+    demo: bool,
     declined: bool,
     mouse_tracked: bool,
     scale: f32,
@@ -90,7 +96,7 @@ unsafe fn find_window_exact(class: &str) -> HWND {
 }
 
 /// 업데이트 대화상자를 연다. 이미 열려 있으면 앞으로 가져온다.
-pub fn open(owner: HWND, release: &ReleaseInfo, current: Version) -> bool {
+pub fn open(owner: HWND, release: &ReleaseInfo, current: Version, demo: bool) -> bool {
     unsafe {
         let existing = find_window_exact(UPDATE_CLASS);
         if !existing.is_null() {
@@ -124,6 +130,9 @@ pub fn open(owner: HWND, release: &ReleaseInfo, current: Version) -> bool {
             scroll: 0.0,
             max_scroll: 0.0,
             cancel: None,
+            progress: Arc::new((AtomicU64::new(0), AtomicU64::new(0))),
+            outcome: Arc::new(Mutex::new(None)),
+            demo,
             declined: false,
             mouse_tracked: false,
             scale: 1.0,
@@ -165,18 +174,6 @@ pub fn open(owner: HWND, release: &ReleaseInfo, current: Version) -> bool {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         true
-    }
-}
-
-fn post_payload<T>(hwnd: HWND, msg: u32, payload: T) {
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return;
-        }
-        let raw = Box::into_raw(Box::new(payload));
-        if PostMessageW(hwnd, msg, 0, raw as isize) == 0 {
-            drop(Box::from_raw(raw));
-        }
     }
 }
 
@@ -243,7 +240,7 @@ impl UpdateDialog {
     fn decline(&mut self) {
         if !self.declined {
             self.declined = true;
-            post_payload(self.owner, WM_APP_DLG_DECLINED, self.release.tag.clone());
+            crate::widget::post_declined(self.owner, self.release.tag.clone());
         }
     }
 
@@ -281,8 +278,19 @@ impl UpdateDialog {
     }
 
     fn start_download(&mut self) {
+        if self.demo {
+            self.state = DialogState::Error(
+                "데모 모드에서는 실제로 업데이트를 설치하지 않습니다.".to_string(),
+            );
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(cancel.clone());
+        self.progress = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+        self.outcome = Arc::new(Mutex::new(None));
+        let progress = Arc::clone(&self.progress);
+        let outcome = Arc::clone(&self.outcome);
         self.state = DialogState::Downloading {
             done: 0,
             total: self.release.asset_size,
@@ -295,45 +303,70 @@ impl UpdateDialog {
         let release = self.release.clone();
         thread::spawn(move || {
             let hwnd = hwnd_addr as HWND;
+            let notify = |msg: u32| {
+                if unsafe { IsWindow(hwnd) } != 0 {
+                    unsafe {
+                        let _ = PostMessageW(hwnd, msg, 0, 0);
+                    }
+                }
+            };
             let mut last_post: Option<Instant> = None;
-            let mut progress = |done: u64, total: u64| {
+            let mut on_progress = |done: u64, total: u64| {
+                progress.0.store(done, Ordering::Relaxed);
+                progress.1.store(total, Ordering::Relaxed);
                 let should_post = match last_post {
                     None => true,
                     Some(t) => t.elapsed() >= Duration::from_millis(50),
                 };
                 if should_post || (total > 0 && done >= total) {
                     last_post = Some(Instant::now());
-                    post_payload(hwnd, WM_APP_DLG_PROGRESS, (done, total));
+                    notify(WM_APP_DLG_PROGRESS);
+                }
+            };
+            let cleanup_dir = |path: &std::path::Path| {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
                 }
             };
 
-            let outcome: Result<(), String> =
-                match update::download_and_verify(&release, &mut progress, &cancel) {
-                    Ok(path) => {
-                        post_payload(hwnd, WM_APP_DLG_STAGE, 1u8);
-                        let target = match std::env::current_exe() {
-                            Ok(target) => target,
+            let result: Result<(), String> = match update::download_and_verify(
+                &release,
+                &mut on_progress,
+                &cancel,
+            ) {
+                Ok(path) => {
+                    // 다운로드 완료 직후 취소되었다면 설치 준비로 넘어가지 않는다.
+                    if cancel.load(Ordering::SeqCst) {
+                        cleanup_dir(&path);
+                        Err("업데이트가 취소되었습니다.".to_string())
+                    } else {
+                        notify(WM_APP_DLG_STAGE);
+                        match std::env::current_exe() {
                             Err(e) => {
-                                post_payload(
-                                    hwnd,
-                                    WM_APP_DLG_DONE,
-                                    Err::<(), String>(format!(
-                                        "실행 파일 경로를 확인할 수 없습니다: {e}"
-                                    )),
-                                );
-                                return;
+                                cleanup_dir(&path);
+                                Err(format!("실행 파일 경로를 확인할 수 없습니다: {e}"))
                             }
-                        };
-                        post_payload(hwnd, WM_APP_DLG_STAGE, 2u8);
-                        match update::prepare_install(&release, &path, &target) {
-                            Ok(()) => Ok(()),
-                            Err(e) => Err(e.to_string()),
+                            Ok(target) => {
+                                if cancel.load(Ordering::SeqCst) {
+                                    cleanup_dir(&path);
+                                    Err("업데이트가 취소되었습니다.".to_string())
+                                } else {
+                                    match update::prepare_install(&release, &path, &target) {
+                                        Ok(()) => Ok(()),
+                                        Err(e) => Err(e.to_string()),
+                                    }
+                                }
+                            }
                         }
                     }
-                    Err(update::UpdateError::Cancelled) => Err("업데이트가 취소되었습니다.".to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-            post_payload(hwnd, WM_APP_DLG_DONE, outcome);
+                }
+                Err(update::UpdateError::Cancelled) => {
+                    Err("업데이트가 취소되었습니다.".to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            notify(WM_APP_DLG_DONE);
         });
     }
 
@@ -364,7 +397,7 @@ impl UpdateDialog {
             if name.is_empty() {
                 "COM 포트 모니터".to_string()
             } else {
-                name.to_string()
+                name.chars().take(120).collect()
             }
         };
         c.text(
@@ -758,12 +791,36 @@ fn prepare_notes(body: &str) -> String {
     }
 }
 
+thread_local! {
+    static DIALOG_PROC_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static DEFERRED_DIALOG_DROPS: RefCell<Vec<*mut UpdateDialog>> = const { RefCell::new(Vec::new()) };
+}
+
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let depth = DIALOG_PROC_DEPTH.with(|d| {
+        let v = d.get();
+        d.set(v.saturating_add(1));
+        v
+    });
+    let result = dialog_proc_inner(hwnd, msg, wparam, lparam);
+    DIALOG_PROC_DEPTH.with(|d| d.set(depth));
+    if depth == 0 {
+        // DestroyWindow가 동기적으로 보낸 WM_NCDESTROY에서 예약된 해제를
+        // 최상위 프로시저가 모두 반환한 뒤에 수행한다(use-after-free 방지).
+        let pending = DEFERRED_DIALOG_DROPS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for ptr in pending {
+            drop(Box::from_raw(ptr));
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn dialog_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UpdateDialog;
         if !ptr.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            DEFERRED_DIALOG_DROPS.with(|q| q.borrow_mut().push(ptr));
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -786,6 +843,21 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_ERASEBKGND => 1,
+        WM_PRINTCLIENT => {
+            let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+            let mut client: RECT = std::mem::zeroed();
+            windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+            let (w, h) = (client.right - client.left, client.bottom - client.top);
+            crate::gfx::paint_buffered(hdc, w, h, |canvas| app.paint_canvas(canvas));
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if app.pressed != Btn::None {
+                app.pressed = Btn::None;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_MOUSEMOVE => {
             let (lx, ly) = cursor_logical(hwnd, app.scale);
             let hit = app.hit_test(lx, ly);
@@ -881,30 +953,30 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_APP_DLG_PROGRESS => {
-            if lparam != 0 {
-                let payload = *Box::from_raw(lparam as *mut (u64, u64));
-                if let DialogState::Downloading { done, total } = &mut app.state {
-                    *done = payload.0;
-                    if payload.1 > 0 {
-                        *total = payload.1;
-                    }
+            let done = app.progress.0.load(Ordering::Relaxed);
+            let total = app.progress.1.load(Ordering::Relaxed);
+            if let DialogState::Downloading { done: d, total: t } = &mut app.state {
+                *d = done;
+                if total > 0 {
+                    *t = total;
                 }
-                InvalidateRect(hwnd, null(), 0);
             }
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_APP_DLG_STAGE => {
-            if lparam != 0 {
-                let _stage = *Box::from_raw(lparam as *mut u8);
-                app.state = DialogState::Installing;
-                InvalidateRect(hwnd, null(), 0);
-            }
+            app.state = DialogState::Installing;
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_APP_DLG_DONE => {
-            if lparam != 0 {
-                let outcome = *Box::from_raw(lparam as *mut Result<(), String>);
-                match outcome {
+            let outcome = app
+                .outcome
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(result) = outcome {
+                match result {
                     Ok(()) => {
                         app.state = DialogState::Done;
                         InvalidateRect(hwnd, null(), 0);

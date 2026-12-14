@@ -521,6 +521,49 @@ pub fn run_install_helper(job_path: &OsStr) -> i32 {
     install::run_install_helper_impl(job_path)
 }
 
+/// 지난 업데이트가 남긴 작업 폴더를 정리하고, 복구/실패 흔적이 있으면 안내 문구를 반환한다.
+pub fn cleanup_update_dirs() -> Option<String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    if local_app_data.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(local_app_data)
+        .join("ComportMonitorWidget")
+        .join("updates");
+    let entries = fs::read_dir(&root).ok()?;
+    let mut recovered = false;
+    let mut failed = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.len() != 32
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        if path.join("recovered").exists() {
+            recovered = true;
+        }
+        if path.join("helper-error").exists() {
+            failed = true;
+        }
+        let _ = fs::remove_dir_all(&path);
+    }
+    if recovered {
+        Some("이전 업데이트가 실패해 기존 버전으로 복구되었습니다.".to_string())
+    } else if failed {
+        Some("지난 업데이트 설치에 실패해 기존 버전을 유지하고 있습니다.".to_string())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

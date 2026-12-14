@@ -1,6 +1,6 @@
 [package]
 name = "comport-monitor-widget"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Windows 트레이 위젯: 연결된 COM 포트와 상태를 실시간으로 표시"
 license = "MIT"

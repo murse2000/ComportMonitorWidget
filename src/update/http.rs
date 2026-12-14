@@ -196,7 +196,10 @@ fn open_session() -> Result<Handle, u32> {
             SEND_TIMEOUT_MS,
             RECEIVE_TIMEOUT_MS,
         );
-        set_redirect_policy(session.0);
+        // HTTPS → HTTP 다운그레이드 차단 정책을 설정하지 못하면 요청을 진행하지 않는다(fail-closed).
+        if let Err(code) = set_redirect_policy(session.0) {
+            return Err(code);
+        }
         // TLS 1.2 이상만 허용 (구형 TLS/SSL 다운그레이드 방지).
         // TLS 1.3 비트를 지원하지 않는 OS에서는 TLS 1.2만으로 다시 시도한다.
         let protocols: u32 =
@@ -221,23 +224,31 @@ fn open_session() -> Result<Handle, u32> {
 }
 
 /// 리다이렉트 자동 추적(HTTPS → HTTPS만 허용) 정책을 설정한다.
-fn set_redirect_policy(handle: HANDLE) {
+/// 설정 실패 시 Win32 오류 코드를 반환한다(fail-closed).
+fn set_redirect_policy(handle: HANDLE) -> Result<(), u32> {
     unsafe {
         let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        let _ = WinHttpSetOption(
+        if WinHttpSetOption(
             handle,
             WINHTTP_OPTION_REDIRECT_POLICY,
             &policy as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
         let max_redirects: u32 = MAX_REDIRECTS;
-        let _ = WinHttpSetOption(
+        if WinHttpSetOption(
             handle,
             WINHTTP_OPTION_MAX_HTTP_AUTOMATIC_REDIRECTS,
             &max_redirects as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        ) == 0
+        {
+            return Err(GetLastError());
+        }
     }
+    Ok(())
 }
 
 /// HTTPS GET 요청을 보내고 응답 헤더까지 받는다.
@@ -292,7 +303,6 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Response, String> {
             SEND_TIMEOUT_MS,
             RECEIVE_TIMEOUT_MS,
         );
-        set_redirect_policy(request.0);
     }
 
     let header_text = {

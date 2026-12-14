@@ -139,8 +139,9 @@ pub fn apply_rounded_chrome(hwnd: HWND, radius_px: i32, border_color: u32) -> bo
         unsafe {
             let diameter = radius_px.max(1) * 2;
             let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
-            if !region.is_null() {
-                SetWindowRgn(hwnd, region, 1);
+            if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+                // SetWindowRgn 실패 시 소유권이 넘어가지 않으므로 직접 해제한다.
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(region as _);
             }
         }
     }
@@ -167,12 +168,13 @@ pub struct LoadedIcon {
     pub owned: bool,
 }
 
-impl LoadedIcon {
-    pub fn destroy(self) {
+impl Drop for LoadedIcon {
+    fn drop(&mut self) {
         if self.owned && !self.handle.is_null() {
             unsafe {
                 DestroyIcon(self.handle);
             }
+            self.owned = false;
         }
     }
 }
